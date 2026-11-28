@@ -525,6 +525,155 @@ const mapInvoiceFromSupabase = (row) => {
   }
 }
 
+// ─── QUERY CACHE & PERFORMANCE HELPERS ─────────────────────────────────────────
+const _apiCache = new Map()
+const _inflightRequests = new Map()
+
+function invalidateCache(...keys) {
+  for (const key of keys) {
+    _apiCache.delete(key)
+  }
+}
+
+async function cachedFetch(key, ttlMs, fetcher) {
+  const cached = _apiCache.get(key)
+  if (cached && Date.now() - cached.ts < ttlMs) {
+    return cached.data
+  }
+  if (_inflightRequests.has(key)) {
+    return _inflightRequests.get(key)
+  }
+  const promise = (async () => {
+    try {
+      const data = await fetcher()
+      _apiCache.set(key, { data, ts: Date.now() })
+      return data
+    } finally {
+      _inflightRequests.delete(key)
+    }
+  })()
+  _inflightRequests.set(key, promise)
+  return promise
+}
+
+async function getNextPrefixedId(table, prefix, regex, padLength = 3) {
+  const [byCreated, byId] = await Promise.all([
+    supabase.from(table).select('id').order('created_at', { ascending: false }).limit(100),
+    supabase.from(table).select('id').order('id', { ascending: false }).limit(20)
+  ])
+  const rows = [...(byCreated.data || []), ...(byId.data || [])]
+  let maxNum = 0
+  for (const row of rows) {
+    const match = row.id?.match(regex)
+    if (match) {
+      const n = parseInt(match[1], 10)
+      if (n > maxNum) maxNum = n
+    }
+  }
+  return `${prefix}${String(maxNum + 1).padStart(padLength, '0')}`
+}
+
+async function fetchSettingsMap(keys) {
+  const result = {}
+  try {
+    const { data } = await supabase.from('settings').select('key, value').in('key', keys)
+    for (const row of data || []) {
+      result[row.key] = row.value
+    }
+  } catch (e) {}
+  return result
+}
+
+async function fetchAllProductsFast() {
+  const pageSize = 1000
+  const { data: firstPage, count } = await supabase
+    .from('products')
+    .select('*', { count: 'exact' })
+    .range(0, pageSize - 1)
+  if (!firstPage || firstPage.length === 0) return []
+  const total = count || firstPage.length
+  if (total <= pageSize || firstPage.length < pageSize) return firstPage
+
+  const pagePromises = []
+  for (let from = pageSize; from < total; from += pageSize) {
+    pagePromises.push(
+      supabase.from('products').select('*').range(from, from + pageSize - 1)
+    )
+  }
+  const pages = await Promise.all(pagePromises)
+  let all = firstPage
+  for (const p of pages) {
+    if (p.data && p.data.length > 0) all = all.concat(p.data)
+  }
+  return all
+}
+
+async function reduceStockForItems(items) {
+  if (!Array.isArray(items) || items.length === 0) return []
+  const ids = items.map(i => i.product_id || i.id).filter(Boolean)
+  const needsNameLookup = items.some(i => !(i.product_id || i.id) && (i.product_name || i.name))
+
+  let prods = []
+  if (!needsNameLookup && ids.length > 0) {
+    const { data } = await supabase.from('products').select('id, name, stock, available').in('id', ids)
+    prods = data || []
+  } else {
+    const { data } = await supabase.from('products').select('id, name, stock, available').range(0, 4999)
+    prods = data || []
+  }
+
+  const byId = new Map()
+  const byName = new Map()
+  for (const p of prods) {
+    byId.set(p.id, p)
+    if (p.name) byName.set(p.name.toLowerCase().trim(), p)
+  }
+
+  const dirty = new Map()
+  const updatedList = []
+
+  for (const item of items) {
+    const qtyToReduce = parseFloat(item.quantity || item.qty || 0)
+    if (qtyToReduce <= 0) continue
+
+    let prod = null
+    if (item.product_id || item.id) prod = byId.get(item.product_id || item.id)
+    if (!prod && (item.product_name || item.name)) {
+      prod = byName.get((item.product_name || item.name).toLowerCase().trim())
+    }
+
+    if (prod) {
+      const curStock = parseFloat(prod.stock || 0)
+      const curAvail = parseFloat(prod.available != null ? prod.available : curStock)
+      const newStock = Math.max(0, curStock - qtyToReduce)
+      const newAvail = Math.max(0, curAvail - qtyToReduce)
+      prod.stock = newStock
+      prod.available = newAvail
+      dirty.set(prod.id, { stock: newStock, available: newAvail })
+
+      updatedList.push({
+        id: prod.id,
+        name: prod.name,
+        reduced_by: qtyToReduce,
+        previous_stock: curStock,
+        new_stock: newStock,
+        new_available: newAvail
+      })
+    }
+  }
+
+  if (dirty.size > 0) {
+    await Promise.all(
+      Array.from(dirty.entries()).map(([id, vals]) =>
+        supabase.from('products').update(vals).eq('id', id)
+      )
+    )
+    invalidateCache('products')
+  }
+
+  return updatedList
+}
+
 // ─── SUPABASE API ROUTER ─────────────────────────────────────────────────────
 export async function handleApiRequest(url, options = {}) {
   const parsed = new URL(url, window.location.origin)
@@ -537,23 +686,30 @@ export async function handleApiRequest(url, options = {}) {
 
   // ─── /api/staff ────────────────────────────────────────────────────────────
   if (pathname === '/api/staff' && method === 'GET') {
-    const { data, error } = await supabase.from('staff').select('*').order('id')
-    if (error) return jsonResponse({ error: error.message }, 500)
-    return jsonResponse((data || []).map(mapStaffFromSupabase))
+    try {
+      const staff = await cachedFetch('staff', 15000, async () => {
+        const { data, error } = await supabase.from('staff').select('*').order('id')
+        if (error) throw new Error(error.message)
+        return (data || []).map(mapStaffFromSupabase)
+      })
+      return jsonResponse(staff)
+    } catch (err) {
+      return jsonResponse({ error: err.message }, 500)
+    }
   }
 
   if (pathname === '/api/staff' && method === 'POST') {
-    const { data: all } = await supabase.from('staff').select('id')
-    const nextNum = (all || []).length + 1
+    const nextId = body.id || await getNextPrefixedId('staff', 'STF-', /^STF-(\d+)$/i, 3)
     const newStaff = {
       ...body,
-      id: body.id || `STF-${String(nextNum).padStart(3, '0')}`,
+      id: nextId,
       status: body.status || 'Active',
       attendance: body.attendance || [],
       incentives: body.incentives || []
     }
     const { error } = await supabase.from('staff').insert([mapStaffToSupabase(newStaff)])
     if (error) return jsonResponse({ error: error.message }, 500)
+    invalidateCache('staff')
     return jsonResponse(newStaff, 201)
   }
 
@@ -564,11 +720,13 @@ export async function handleApiRequest(url, options = {}) {
       const updated = { ...body, id }
       const { error } = await supabase.from('staff').update(mapStaffToSupabase(updated)).eq('id', id)
       if (error) return jsonResponse({ error: error.message }, 500)
+      invalidateCache('staff')
       return jsonResponse(updated)
     }
     if (method === 'DELETE') {
       const { error } = await supabase.from('staff').delete().eq('id', id)
       if (error) return jsonResponse({ error: error.message }, 500)
+      invalidateCache('staff')
       return jsonResponse({ success: true, id })
     }
   }
@@ -576,9 +734,13 @@ export async function handleApiRequest(url, options = {}) {
   // Attendance & Punch
   if (pathname === '/api/staff/punch-in' && method === 'POST') {
     const { username, passcode, notes } = body
-    const { data: staffList } = await supabase.from('staff').select('*')
-    const staff = (staffList || []).map(mapStaffFromSupabase)
-    const member = staff.find(s => s.username === username && s.passcode === passcode)
+    const { data: memberRow } = await supabase
+      .from('staff')
+      .select('*')
+      .eq('username', username)
+      .eq('passcode', passcode)
+      .maybeSingle()
+    const member = memberRow ? mapStaffFromSupabase(memberRow) : null
     if (!member) return jsonResponse({ error: 'Invalid username or passcode' }, 401)
 
     const now = new Date()
@@ -601,14 +763,19 @@ export async function handleApiRequest(url, options = {}) {
     })
 
     await supabase.from('staff').update({ attendance: member.attendance }).eq('id', member.id)
+    invalidateCache('staff')
     return jsonResponse({ success: true, member })
   }
 
   if (pathname === '/api/staff/punch-out' && method === 'POST') {
     const { username, passcode, notes } = body
-    const { data: staffList } = await supabase.from('staff').select('*')
-    const staff = (staffList || []).map(mapStaffFromSupabase)
-    const member = staff.find(s => s.username === username && s.passcode === passcode)
+    const { data: memberRow } = await supabase
+      .from('staff')
+      .select('*')
+      .eq('username', username)
+      .eq('passcode', passcode)
+      .maybeSingle()
+    const member = memberRow ? mapStaffFromSupabase(memberRow) : null
     if (!member) return jsonResponse({ error: 'Invalid username or passcode' }, 401)
 
     const now = new Date()
@@ -633,6 +800,7 @@ export async function handleApiRequest(url, options = {}) {
     }
 
     await supabase.from('staff').update({ attendance: member.attendance }).eq('id', member.id)
+    invalidateCache('staff')
     return jsonResponse({ success: true, member })
   }
 
@@ -645,6 +813,7 @@ export async function handleApiRequest(url, options = {}) {
     if (!member.attendance) member.attendance = []
     member.attendance.unshift(body)
     await supabase.from('staff').update({ attendance: member.attendance }).eq('id', id)
+    invalidateCache('staff')
     return jsonResponse({ success: true, member })
   }
 
@@ -666,28 +835,33 @@ export async function handleApiRequest(url, options = {}) {
     }
     member.incentives.unshift(newEntry)
     await supabase.from('staff').update({ incentives: member.incentives }).eq('id', id)
+    invalidateCache('staff')
     return jsonResponse({ success: true, member, newEntry })
   }
 
   // ─── /api/leads ────────────────────────────────────────────────────────────
   if (pathname === '/api/leads' && method === 'GET') {
-    const { data, error } = await supabase.from('leads').select('*').order('date', { ascending: false })
-    if (error) return jsonResponse({ error: error.message }, 500)
-    return jsonResponse((data || []).map(mapLeadFromSupabase))
+    try {
+      const leads = await cachedFetch('leads', 15000, async () => {
+        const { data, error } = await supabase.from('leads').select('*').order('date', { ascending: false })
+        if (error) throw new Error(error.message)
+        return (data || []).map(mapLeadFromSupabase)
+      })
+      return jsonResponse(leads)
+    } catch (err) {
+      return jsonResponse({ error: err.message }, 500)
+    }
   }
 
   if (pathname === '/api/leads' && method === 'POST') {
-    const { data: all } = await supabase.from('leads').select('id')
-    const nums = (all || []).map(l => {
-      const match = l.id?.match(/^L(\d+)$/i)
-      return match ? parseInt(match[1]) : 0
-    })
+    const newId = await getNextPrefixedId('leads', 'L', /^L(\d+)$/i, 3)
     const newLead = {
       ...body,
-      id: `L${String(Math.max(...nums, 0) + 1).padStart(3, '0')}`
+      id: newId
     }
     const { error } = await supabase.from('leads').insert([mapLeadToSupabase(newLead)])
     if (error) return jsonResponse({ error: error.message }, 500)
+    invalidateCache('leads')
     return jsonResponse(newLead, 201)
   }
 
@@ -698,34 +872,40 @@ export async function handleApiRequest(url, options = {}) {
       const updated = { ...body, id }
       const { error } = await supabase.from('leads').update(mapLeadToSupabase(updated)).eq('id', id)
       if (error) return jsonResponse({ error: error.message }, 500)
+      invalidateCache('leads')
       return jsonResponse(updated)
     }
     if (method === 'DELETE') {
       const { error } = await supabase.from('leads').delete().eq('id', id)
       if (error) return jsonResponse({ error: error.message }, 500)
+      invalidateCache('leads')
       return jsonResponse({ success: true, id })
     }
   }
 
   // ─── /api/customers ────────────────────────────────────────────────────────
   if (pathname === '/api/customers' && method === 'GET') {
-    const { data, error } = await supabase.from('customers').select('*').order('date', { ascending: false })
-    if (error) return jsonResponse({ error: error.message }, 500)
-    return jsonResponse((data || []).map(mapCustomerFromSupabase))
+    try {
+      const customers = await cachedFetch('customers', 15000, async () => {
+        const { data, error } = await supabase.from('customers').select('*').order('date', { ascending: false })
+        if (error) throw new Error(error.message)
+        return (data || []).map(mapCustomerFromSupabase)
+      })
+      return jsonResponse(customers)
+    } catch (err) {
+      return jsonResponse({ error: err.message }, 500)
+    }
   }
 
   if (pathname === '/api/customers' && method === 'POST') {
-    const { data: all } = await supabase.from('customers').select('id')
-    const nums = (all || []).map(c => {
-      const match = c.id?.match(/^C-(\d+)$/i)
-      return match ? parseInt(match[1]) : 0
-    })
+    const nextId = body.id || await getNextPrefixedId('customers', 'C-', /^C-(\d+)$/i, 3)
     const newCust = {
       ...body,
-      id: body.id || `C-${String(Math.max(...nums, 0) + 1).padStart(3, '0')}`
+      id: nextId
     }
     const { error } = await supabase.from('customers').insert([mapCustomerToSupabase(newCust)])
     if (error) return jsonResponse({ error: error.message }, 500)
+    invalidateCache('customers')
     return jsonResponse(newCust, 201)
   }
 
@@ -736,11 +916,13 @@ export async function handleApiRequest(url, options = {}) {
       const updated = { ...body, id }
       const { error } = await supabase.from('customers').update(mapCustomerToSupabase(updated)).eq('id', id)
       if (error) return jsonResponse({ error: error.message }, 500)
+      invalidateCache('customers')
       return jsonResponse(updated)
     }
     if (method === 'DELETE') {
       const { error } = await supabase.from('customers').delete().eq('id', id)
       if (error) return jsonResponse({ error: error.message }, 500)
+      invalidateCache('customers')
       return jsonResponse({ success: true, id })
     }
   }
@@ -748,12 +930,15 @@ export async function handleApiRequest(url, options = {}) {
   // ─── /api/contacts ─────────────────────────────────────────────────────────
   if (pathname === '/api/contacts' && method === 'GET') {
     try {
-      const { data, error } = await supabase.from('contacts').select('*').order('id', { ascending: false })
-      if (error) {
-        console.warn('[apiAdapter] contacts fetch warning:', error.message)
-        return jsonResponse([])
-      }
-      return jsonResponse((data || []).map(mapContactFromSupabase))
+      const contacts = await cachedFetch('contacts', 15000, async () => {
+        const { data, error } = await supabase.from('contacts').select('*').order('id', { ascending: false })
+        if (error) {
+          console.warn('[apiAdapter] contacts fetch warning:', error.message)
+          return []
+        }
+        return (data || []).map(mapContactFromSupabase)
+      })
+      return jsonResponse(contacts)
     } catch {
       return jsonResponse([])
     }
@@ -761,17 +946,14 @@ export async function handleApiRequest(url, options = {}) {
 
   if (pathname === '/api/contacts' && method === 'POST') {
     try {
-      const { data: all } = await supabase.from('contacts').select('id')
-      const nums = (all || []).map(c => {
-        const match = c.id?.match(/^CNT-(\d+)$/i)
-        return match ? parseInt(match[1]) : 0
-      })
+      const nextId = body.id || await getNextPrefixedId('contacts', 'CNT-', /^CNT-(\d+)$/i, 3)
       const newContact = {
         ...body,
-        id: body.id || `CNT-${String(Math.max(...nums, 0) + 1).padStart(3, '0')}`
+        id: nextId
       }
       const { error } = await supabase.from('contacts').insert([mapContactToSupabase(newContact)])
       if (error) console.warn('[apiAdapter] contacts insert warning:', error.message)
+      invalidateCache('contacts')
       return jsonResponse(newContact, 201)
     } catch {
       return jsonResponse(body, 201)
@@ -787,6 +969,7 @@ export async function handleApiRequest(url, options = {}) {
         const { error } = await supabase.from('contacts').update(mapContactToSupabase(updated)).eq('id', id)
         if (error) console.warn('[apiAdapter] contacts update warning:', error.message)
       } catch {}
+      invalidateCache('contacts')
       return jsonResponse(updated)
     }
     if (method === 'DELETE') {
@@ -794,29 +977,34 @@ export async function handleApiRequest(url, options = {}) {
         const { error } = await supabase.from('contacts').delete().eq('id', id)
         if (error) console.warn('[apiAdapter] contacts delete warning:', error.message)
       } catch {}
+      invalidateCache('contacts')
       return jsonResponse({ success: true, id })
     }
   }
 
   // ─── /api/orders ───────────────────────────────────────────────────────────
   if (pathname === '/api/orders' && method === 'GET') {
-    const { data, error } = await supabase.from('orders').select('*').order('date', { ascending: false })
-    if (error) return jsonResponse({ error: error.message }, 500)
-    return jsonResponse((data || []).map(mapOrderFromSupabase))
+    try {
+      const orders = await cachedFetch('orders', 15000, async () => {
+        const { data, error } = await supabase.from('orders').select('*').order('date', { ascending: false })
+        if (error) throw new Error(error.message)
+        return (data || []).map(mapOrderFromSupabase)
+      })
+      return jsonResponse(orders)
+    } catch (err) {
+      return jsonResponse({ error: err.message }, 500)
+    }
   }
 
   if (pathname === '/api/orders' && method === 'POST') {
-    const { data: all } = await supabase.from('orders').select('id')
-    const nums = (all || []).map(o => {
-      const match = o.id?.match(/^ORD-(\d+)$/i)
-      return match ? parseInt(match[1]) : 0
-    })
+    const nextId = body.id || await getNextPrefixedId('orders', 'ORD-', /^ORD-(\d+)$/i, 3)
     const newOrder = {
       ...body,
-      id: body.id || `ORD-${String(Math.max(...nums, 0) + 1).padStart(3, '0')}`
+      id: nextId
     }
     const { error } = await supabase.from('orders').insert([mapOrderToSupabase(newOrder)])
     if (error) return jsonResponse({ error: error.message }, 500)
+    invalidateCache('orders')
     return jsonResponse(newOrder, 201)
   }
 
@@ -827,11 +1015,13 @@ export async function handleApiRequest(url, options = {}) {
       const updated = { ...body, id }
       const { error } = await supabase.from('orders').update(mapOrderToSupabase(updated)).eq('id', id)
       if (error) return jsonResponse({ error: error.message }, 500)
+      invalidateCache('orders')
       return jsonResponse(updated)
     }
     if (method === 'DELETE') {
       const { error } = await supabase.from('orders').delete().eq('id', id)
       if (error) return jsonResponse({ error: error.message }, 500)
+      invalidateCache('orders')
       return jsonResponse({ success: true, id })
     }
   }
@@ -865,68 +1055,76 @@ function getQuotationSqft(cat, customMap = {}) {
 
   // ─── /api/products & /api/categories ───────────────────────────────────────
   if (pathname === '/api/products' && method === 'GET') {
-    let prods = []
-    let from = 0
-    const pageSize = 1000
-    while (true) {
-      const { data } = await supabase.from('products').select('*').range(from, from + pageSize - 1)
-      if (!data || data.length === 0) break
-      prods = prods.concat(data)
-      if (data.length < pageSize) break
-      from += pageSize
-    }
-    const { data: cats } = await supabase.from('categories').select('*').range(0, 4999)
-    const categories = cats || []
-    let customMap = {}
-    try {
-      const { data: qSetting } = await supabase.from('settings').select('value').eq('key', 'category_quotation_sqft').maybeSingle()
-      if (qSetting && qSetting.value) customMap = qSetting.value
-    } catch (e) {}
+    const joined = await cachedFetch('products', 30000, async () => {
+      const [prods, catsRes, settingsMap] = await Promise.all([
+        fetchAllProductsFast(),
+        supabase.from('categories').select('*').range(0, 4999),
+        fetchSettingsMap(['category_quotation_sqft', 'product_hsn_tax_map'])
+      ])
+      const categories = catsRes.data || []
+      const catMap = new Map()
+      for (const c of categories) catMap.set(c.id, c)
 
-    let productHsnTaxMap = {}
-    try {
-      const { data: taxSetting } = await supabase.from('settings').select('value').eq('key', 'product_hsn_tax_map').maybeSingle()
-      if (taxSetting && taxSetting.value) productHsnTaxMap = taxSetting.value
-    } catch (e) {}
+      const customMap = settingsMap.category_quotation_sqft || {}
+      const productHsnTaxMap = settingsMap.product_hsn_tax_map || {}
 
-    const joined = (prods || []).map(p => {
-      const meta = productHsnTaxMap[p.id] || {}
-      let brand = p.brand || meta.brand || 'KAG'
-      if (brand.toUpperCase().includes('KAG')) brand = 'KAG'
-      else if (brand.toUpperCase().includes('PUPA')) brand = 'PUPA'
-      else if (brand.toUpperCase().includes('ROFF')) brand = 'ROFF'
-      const brandUpper = brand.toUpperCase()
+      return (prods || []).map(p => {
+        const meta = productHsnTaxMap[p.id] || {}
+        let brand = p.brand || meta.brand || 'KAG'
+        if (brand.toUpperCase().includes('KAG')) brand = 'KAG'
+        else if (brand.toUpperCase().includes('PUPA')) brand = 'PUPA'
+        else if (brand.toUpperCase().includes('ROFF')) brand = 'ROFF'
+        const brandUpper = brand.toUpperCase()
 
-      const cat = p.category_id && p.category_id !== 'NO_CAT' ? categories.find(c => c.id === p.category_id) : null
-      const isSan = (cat && cat.type === 'SANITARY') || brandUpper.includes('PUPA')
-      const isAdh = (cat && cat.type === 'ADHESIVE') || brandUpper.includes('ROFF')
-      const isHard = (cat && cat.type === 'HARDWARE')
+        const cat = p.category_id && p.category_id !== 'NO_CAT' ? catMap.get(p.category_id) || null : null
+        const isSan = (cat && cat.type === 'SANITARY') || brandUpper.includes('PUPA')
+        const isAdh = (cat && cat.type === 'ADHESIVE') || brandUpper.includes('ROFF')
+        const isHard = (cat && cat.type === 'HARDWARE')
 
-      const defaultHsn = isSan ? '69101000' : isAdh ? '32141000' : '69072300'
-      const hsn_code = p.hsn_code || meta.hsn_code || defaultHsn
-      const tax_percent = p.tax_percent != null ? p.tax_percent : (meta.tax_percent != null ? meta.tax_percent : 18)
-      const gst_percent = p.gst_percent != null ? p.gst_percent : (meta.gst_percent != null ? meta.gst_percent : 18)
+        const defaultHsn = isSan ? '69101000' : isAdh ? '32141000' : '69072300'
+        const hsn_code = p.hsn_code || meta.hsn_code || defaultHsn
+        const tax_percent = p.tax_percent != null ? p.tax_percent : (meta.tax_percent != null ? meta.tax_percent : 18)
+        const gst_percent = p.gst_percent != null ? p.gst_percent : (meta.gst_percent != null ? meta.gst_percent : 18)
 
-      // Intelligent purchase rate fallback if not directly recorded
-      let estimatedRate = 0
-      if (cat) {
-        estimatedRate = cat.online_price ? Math.round(cat.online_price * 0.70) : (cat.mrp ? Math.round(cat.mrp * 0.55) : 0)
-      } else if (p.price) {
-        const numP = cleanNumber(p.price)
-        estimatedRate = numP > 0 ? Math.round(numP * 0.70) : 0
-      }
-      const purchase_rate = p.purchase_rate != null && p.purchase_rate > 0 
-        ? p.purchase_rate 
-        : (meta.purchase_rate != null && meta.purchase_rate > 0 ? meta.purchase_rate : estimatedRate)
+        // Intelligent purchase rate fallback if not directly recorded
+        let estimatedRate = 0
+        if (cat) {
+          estimatedRate = cat.online_price ? Math.round(cat.online_price * 0.70) : (cat.mrp ? Math.round(cat.mrp * 0.55) : 0)
+        } else if (p.price) {
+          const numP = cleanNumber(p.price)
+          estimatedRate = numP > 0 ? Math.round(numP * 0.70) : 0
+        }
+        const purchase_rate = p.purchase_rate != null && p.purchase_rate > 0 
+          ? p.purchase_rate 
+          : (meta.purchase_rate != null && meta.purchase_rate > 0 ? meta.purchase_rate : estimatedRate)
 
-      let rawUnit = meta.unit || p.unit || cat?.unit
-      if (!rawUnit || (String(rawUnit).toLowerCase().includes('box') && (isSan || isAdh || isHard))) {
-        rawUnit = isSan ? 'pcs' : isAdh ? 'bags' : isHard ? 'sets' : 'boxes'
-      }
-      const unit = normalizeUnit(rawUnit)
-      const displayPrice = isSan ? `₹${cat?.online_price || 0}/pc` : isAdh ? `₹${cat?.online_price || 0}/bag` : isHard ? `₹${cat?.online_price || 0}/set` : `₹${cat?.sqft_price || 0}/sqft`
+        let rawUnit = meta.unit || p.unit || cat?.unit
+        if (!rawUnit || (String(rawUnit).toLowerCase().includes('box') && (isSan || isAdh || isHard))) {
+          rawUnit = isSan ? 'pcs' : isAdh ? 'bags' : isHard ? 'sets' : 'boxes'
+        }
+        const unit = normalizeUnit(rawUnit)
+        const displayPrice = isSan ? `₹${cat?.online_price || 0}/pc` : isAdh ? `₹${cat?.online_price || 0}/bag` : isHard ? `₹${cat?.online_price || 0}/set` : `₹${cat?.sqft_price || 0}/sqft`
 
-      if (cat) {
+        if (cat) {
+          return {
+            ...p,
+            brand,
+            unit,
+            hsn_code,
+            tax_percent,
+            gst_percent,
+            purchase_rate,
+            mrp: cat.mrp,
+            online_price: cat.online_price,
+            sqft_price: cat.sqft_price,
+            price: displayPrice,
+            pcs_per_box: cat.pcs_per_box,
+            sqft_per_box: cat.sqft_per_box,
+            sqft_per_box_quotation: (isSan || isAdh || isHard) ? 1 : getQuotationSqft(cat, customMap),
+            weight_per_box: cat.weight_per_box,
+            category: cat.name
+          }
+        }
         return {
           ...p,
           brand,
@@ -934,27 +1132,9 @@ function getQuotationSqft(cat, customMap = {}) {
           hsn_code,
           tax_percent,
           gst_percent,
-          purchase_rate,
-          mrp: cat.mrp,
-          online_price: cat.online_price,
-          sqft_price: cat.sqft_price,
-          price: displayPrice,
-          pcs_per_box: cat.pcs_per_box,
-          sqft_per_box: cat.sqft_per_box,
-          sqft_per_box_quotation: (isSan || isAdh || isHard) ? 1 : getQuotationSqft(cat, customMap),
-          weight_per_box: cat.weight_per_box,
-          category: cat.name
+          purchase_rate
         }
-      }
-      return {
-        ...p,
-        brand,
-        unit,
-        hsn_code,
-        tax_percent,
-        gst_percent,
-        purchase_rate
-      }
+      })
     })
     return jsonResponse(joined)
   }
@@ -987,6 +1167,7 @@ function getQuotationSqft(cat, customMap = {}) {
       }
     }
 
+    invalidateCache('products')
     return jsonResponse({
       ...newProduct,
       hsn_code: hsn_code || '69072300',
@@ -1030,6 +1211,7 @@ function getQuotationSqft(cat, customMap = {}) {
       }
     }
 
+    invalidateCache('products')
     return jsonResponse({
       success: true,
       id,
@@ -1044,47 +1226,42 @@ function getQuotationSqft(cat, customMap = {}) {
   if (productIdMatch && method === 'DELETE') {
     const id = productIdMatch[1]
     await supabase.from('products').delete().eq('id', id)
+    invalidateCache('products')
     return jsonResponse({ success: true, id })
   }
 
   if (pathname === '/api/categories' && method === 'GET') {
-    const { data: rawCats } = await supabase.from('categories').select('*').range(0, 4999)
-    let customMap = {}
-    let brandMap = {}
-    let unitMap = {}
-    try {
-      const { data: qSetting } = await supabase.from('settings').select('value').eq('key', 'category_quotation_sqft').maybeSingle()
-      if (qSetting && qSetting.value) customMap = qSetting.value
-    } catch (e) {}
-    try {
-      const { data: bSetting } = await supabase.from('settings').select('value').eq('key', 'category_brand_map').maybeSingle()
-      if (bSetting && bSetting.value) brandMap = bSetting.value
-    } catch (e) {}
-    try {
-      const { data: uSetting } = await supabase.from('settings').select('value').eq('key', 'category_unit_map').maybeSingle()
-      if (uSetting && uSetting.value) unitMap = uSetting.value
-    } catch (e) {}
+    const enriched = await cachedFetch('categories', 30000, async () => {
+      const [catsRes, settingsMap] = await Promise.all([
+        supabase.from('categories').select('*').range(0, 4999),
+        fetchSettingsMap(['category_quotation_sqft', 'category_brand_map', 'category_unit_map'])
+      ])
+      const rawCats = catsRes.data || []
+      const customMap = settingsMap.category_quotation_sqft || {}
+      const brandMap = settingsMap.category_brand_map || {}
+      const unitMap = settingsMap.category_unit_map || {}
 
-    const enriched = (rawCats || []).map(c => {
-      let b = brandMap[c.id]
-      if (!b) {
+      return rawCats.map(c => {
+        let b = brandMap[c.id]
+        if (!b) {
+          const uType = (c.type || '').toUpperCase()
+          const uName = (c.name || '').toUpperCase()
+          if (uType === 'SANITARY' || uName.includes('PUPA')) b = 'PUPA'
+          else if (uType === 'ADHESIVE' || uName.includes('ROFF')) b = 'ROFF'
+          else b = 'KAG'
+        }
         const uType = (c.type || '').toUpperCase()
-        const uName = (c.name || '').toUpperCase()
-        if (uType === 'SANITARY' || uName.includes('PUPA')) b = 'PUPA'
-        else if (uType === 'ADHESIVE' || uName.includes('ROFF')) b = 'ROFF'
-        else b = 'KAG'
-      }
-      const uType = (c.type || '').toUpperCase()
-      const isSanitaryOrAdh = uType === 'SANITARY' || uType === 'ADHESIVE' || uType === 'HARDWARE' || b === 'PUPA' || b === 'ROFF'
-      const defaultUnit = (uType === 'SANITARY' || b === 'PUPA') ? 'Pcs' : (uType === 'ADHESIVE' || b === 'ROFF') ? 'Bag' : uType === 'HARDWARE' ? 'Set' : 'Box'
-      const unit = unitMap[c.id] || c.unit || defaultUnit
+        const isSanitaryOrAdh = uType === 'SANITARY' || uType === 'ADHESIVE' || uType === 'HARDWARE' || b === 'PUPA' || b === 'ROFF'
+        const defaultUnit = (uType === 'SANITARY' || b === 'PUPA') ? 'Pcs' : (uType === 'ADHESIVE' || b === 'ROFF') ? 'Bag' : uType === 'HARDWARE' ? 'Set' : 'Box'
+        const unit = unitMap[c.id] || c.unit || defaultUnit
 
-      return {
-        ...c,
-        brand: b,
-        unit,
-        sqft_per_box_quotation: isSanitaryOrAdh ? 1 : getQuotationSqft(c, customMap)
-      }
+        return {
+          ...c,
+          brand: b,
+          unit,
+          sqft_per_box_quotation: isSanitaryOrAdh ? 1 : getQuotationSqft(c, customMap)
+        }
+      })
     })
     return jsonResponse(enriched)
   }
@@ -1164,6 +1341,7 @@ function getQuotationSqft(cat, customMap = {}) {
     }
 
     await supabase.from('categories').insert([newCat])
+    invalidateCache('categories', 'products')
 
     brandMap[newCatId] = targetBrand
     try {
@@ -1256,6 +1434,7 @@ function getQuotationSqft(cat, customMap = {}) {
       } catch (e) {}
     }
 
+    invalidateCache('categories', 'products')
     return jsonResponse({
       ...newCategory,
       brand: body.brand ? body.brand.toUpperCase().trim() : 'KAG',
@@ -1327,6 +1506,7 @@ function getQuotationSqft(cat, customMap = {}) {
       } catch (e) {}
     }
 
+    invalidateCache('categories', 'products')
     return jsonResponse({
       success: true,
       id,
@@ -1340,6 +1520,7 @@ function getQuotationSqft(cat, customMap = {}) {
   if (categoryIdMatch && method === 'DELETE') {
     const id = categoryIdMatch[1]
     await supabase.from('categories').delete().eq('id', id)
+    invalidateCache('categories', 'products')
     return jsonResponse({ success: true, id })
   }
 
@@ -1437,6 +1618,7 @@ function getQuotationSqft(cat, customMap = {}) {
       }
     }
 
+    invalidateCache('categories', 'products')
     return jsonResponse({ success: true, brand: targetBrand, discount_percentage: pct, brand_discounts: brandDiscounts })
   }
 
@@ -1447,48 +1629,7 @@ function getQuotationSqft(cat, customMap = {}) {
       return jsonResponse({ error: 'No items provided for stock reduction' }, 400)
     }
 
-    const { data: allProds } = await supabase.from('products').select('*').range(0, 4999)
-    const updatedList = []
-
-    for (const item of items) {
-      const qtyToReduce = parseFloat(item.quantity || item.qty || 0)
-      if (qtyToReduce <= 0) continue
-
-      let prod = null
-      if (item.product_id || item.id) {
-        const targetId = item.product_id || item.id
-        prod = (allProds || []).find(p => p.id === targetId)
-      }
-      if (!prod && (item.product_name || item.name)) {
-        const targetName = (item.product_name || item.name).toLowerCase().trim()
-        prod = (allProds || []).find(p => p.name.toLowerCase().trim() === targetName)
-      }
-
-      if (prod) {
-        const curStock = parseFloat(prod.stock || 0)
-        const curAvail = parseFloat(prod.available != null ? prod.available : curStock)
-        const newStock = Math.max(0, curStock - qtyToReduce)
-        const newAvail = Math.max(0, curAvail - qtyToReduce)
-
-        await supabase.from('products').update({
-          stock: newStock,
-          available: newAvail
-        }).eq('id', prod.id)
-
-        // update in-memory list for subsequent items of same product
-        prod.stock = newStock
-        prod.available = newAvail
-
-        updatedList.push({
-          id: prod.id,
-          name: prod.name,
-          reduced_by: qtyToReduce,
-          previous_stock: curStock,
-          new_stock: newStock,
-          new_available: newAvail
-        })
-      }
-    }
+    const updatedList = await reduceStockForItems(items)
 
     return jsonResponse({
       success: true,
@@ -1500,8 +1641,10 @@ function getQuotationSqft(cat, customMap = {}) {
   // ─── /api/billing/invoices (GST Sales Invoices) ──────────────────────────────
   if (pathname === '/api/billing/invoices' && method === 'GET') {
     try {
-      const { data: setting } = await supabase.from('settings').select('value').eq('key', 'gst_sale_invoices').maybeSingle()
-      const invoices = (setting && setting.value) || []
+      const invoices = await cachedFetch('billing_invoices', 15000, async () => {
+        const { data: setting } = await supabase.from('settings').select('value').eq('key', 'gst_sale_invoices').maybeSingle()
+        return (setting && setting.value) || []
+      })
       return jsonResponse(invoices)
     } catch (e) {
       return jsonResponse([])
@@ -1525,27 +1668,7 @@ function getQuotationSqft(cat, customMap = {}) {
 
     // 1. Auto-reduce stock for all items billed!
     if (Array.isArray(newInv.items) && newInv.items.length > 0) {
-      const { data: allProds } = await supabase.from('products').select('*').range(0, 4999)
-      for (const item of newInv.items) {
-        const qtyToReduce = parseFloat(item.quantity || item.qty || 0)
-        if (qtyToReduce <= 0) continue
-
-        let prod = (allProds || []).find(p => p.id === item.product_id || p.name.toLowerCase().trim() === (item.product_name || item.name || '').toLowerCase().trim())
-        if (prod) {
-          const curStock = parseFloat(prod.stock || 0)
-          const curAvail = parseFloat(prod.available != null ? prod.available : curStock)
-          const newStock = Math.max(0, curStock - qtyToReduce)
-          const newAvail = Math.max(0, curAvail - qtyToReduce)
-
-          await supabase.from('products').update({
-            stock: newStock,
-            available: newAvail
-          }).eq('id', prod.id)
-
-          prod.stock = newStock
-          prod.available = newAvail
-        }
-      }
+      await reduceStockForItems(newInv.items)
     }
 
     // 2. Persist invoice to settings
@@ -1556,6 +1679,7 @@ function getQuotationSqft(cat, customMap = {}) {
         value: existingList,
         updated_at: new Date().toISOString()
       }, { onConflict: 'key' })
+      invalidateCache('billing_invoices')
     } catch (e) {
       console.error('Error saving GST invoice:', e)
     }
@@ -1565,9 +1689,16 @@ function getQuotationSqft(cat, customMap = {}) {
 
   // ─── /api/returns ──────────────────────────────────────────────────────────
   if (pathname === '/api/returns' && method === 'GET') {
-    const { data, error } = await supabase.from('returns').select('*').order('created_at', { ascending: false })
-    if (error) return jsonResponse({ error: error.message }, 500)
-    return jsonResponse((data || []).map(mapReturnFromSupabase))
+    try {
+      const returns = await cachedFetch('returns', 15000, async () => {
+        const { data, error } = await supabase.from('returns').select('*').order('created_at', { ascending: false })
+        if (error) throw new Error(error.message)
+        return (data || []).map(mapReturnFromSupabase)
+      })
+      return jsonResponse(returns)
+    } catch (err) {
+      return jsonResponse({ error: err.message }, 500)
+    }
   }
 
   if (pathname === '/api/returns' && method === 'POST') {
@@ -1576,6 +1707,7 @@ function getQuotationSqft(cat, customMap = {}) {
       id: body.id || `RET-${Date.now()}`
     }
     await supabase.from('returns').insert([mapReturnToSupabase(newReturn)])
+    invalidateCache('returns')
     return jsonResponse(newReturn, 201)
   }
 
@@ -1583,38 +1715,53 @@ function getQuotationSqft(cat, customMap = {}) {
   if (returnIdMatch && method === 'DELETE') {
     const id = returnIdMatch[1]
     await supabase.from('returns').delete().eq('id', id)
+    invalidateCache('returns')
     return jsonResponse({ success: true, id })
   }
 
   // ─── /api/referrals ────────────────────────────────────────────────────────
   if (pathname === '/api/referrals' && method === 'GET') {
-    const { data, error } = await supabase.from('referrals').select('*').order('created_at', { ascending: false })
-    if (error) return jsonResponse({ error: error.message }, 500)
-    return jsonResponse((data || []).map(mapReferralFromSupabase))
+    try {
+      const referrals = await cachedFetch('referrals', 15000, async () => {
+        const { data, error } = await supabase.from('referrals').select('*').order('created_at', { ascending: false })
+        if (error) throw new Error(error.message)
+        return (data || []).map(mapReferralFromSupabase)
+      })
+      return jsonResponse(referrals)
+    } catch (err) {
+      return jsonResponse({ error: err.message }, 500)
+    }
   }
 
   if (pathname === '/api/referrals' && method === 'POST') {
-    const { data: all } = await supabase.from('referrals').select('id')
-    const nextNum = (all || []).length + 1
+    const nextId = await getNextPrefixedId('referrals', 'REF-', /^REF-(\d+)$/i, 3)
     const newPartner = {
       ...body,
-      id: `REF-${String(nextNum).padStart(3, '0')}`,
+      id: nextId,
       status: 'Active',
       payouts: [],
       referredOrders: []
     }
     await supabase.from('referrals').insert([mapReferralToSupabase(newPartner)])
+    invalidateCache('referrals')
     return jsonResponse(newPartner, 201)
   }
 
   // ─── /api/invoices ─────────────────────────────────────────────────────────
   if (pathname === '/api/invoices' && method === 'GET') {
-    const { data, error } = await supabase
-      .from('purchase_invoices')
-      .select('*')
-      .order('date', { ascending: false })
-    if (error) return jsonResponse({ error: error.message }, 500)
-    return jsonResponse((data || []).map(mapInvoiceFromSupabase))
+    try {
+      const invoices = await cachedFetch('invoices', 15000, async () => {
+        const { data, error } = await supabase
+          .from('purchase_invoices')
+          .select('*')
+          .order('date', { ascending: false })
+        if (error) throw new Error(error.message)
+        return (data || []).map(mapInvoiceFromSupabase)
+      })
+      return jsonResponse(invoices)
+    } catch (err) {
+      return jsonResponse({ error: err.message }, 500)
+    }
   }
 
   if (pathname === '/api/invoices' && method === 'POST') {
@@ -1628,6 +1775,7 @@ function getQuotationSqft(cat, customMap = {}) {
       console.error('Error saving invoice to Supabase:', error)
       return jsonResponse({ error: error.message }, 500)
     }
+    invalidateCache('invoices')
     return jsonResponse(mapInvoiceFromSupabase(data?.[0] || mapped), 201)
   }
 
@@ -1655,6 +1803,7 @@ function getQuotationSqft(cat, customMap = {}) {
         console.error('Error updating invoice in Supabase:', error)
         return jsonResponse({ error: error.message }, 500)
       }
+      invalidateCache('invoices')
       return jsonResponse(mapInvoiceFromSupabase(data?.[0] || mapped))
     }
 
@@ -1665,6 +1814,7 @@ function getQuotationSqft(cat, customMap = {}) {
         .or(`invoice_no.eq."${invoiceNo}",id.eq."${invoiceNo}"`)
 
       if (error) return jsonResponse({ error: error.message }, 500)
+      invalidateCache('invoices')
       return jsonResponse({ success: true, message: `Invoice ${invoiceNo} deleted.` })
     }
   }

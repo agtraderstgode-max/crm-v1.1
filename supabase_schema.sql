@@ -255,5 +255,46 @@ ALTER TABLE public.purchase_invoices DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.settings DISABLE ROW LEVEL SECURITY;
 
 -- ==============================================================================
+-- PERFORMANCE INDEXES (Prevents Full Table Scans as data grows)
+-- ==============================================================================
+CREATE INDEX IF NOT EXISTS idx_leads_date ON public.leads (date DESC);
+CREATE INDEX IF NOT EXISTS idx_leads_created_at ON public.leads (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_leads_status ON public.leads (status);
+CREATE INDEX IF NOT EXISTS idx_leads_phone ON public.leads (phone);
+
+CREATE INDEX IF NOT EXISTS idx_customers_date ON public.customers (date DESC);
+CREATE INDEX IF NOT EXISTS idx_customers_created_at ON public.customers (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_customers_phone ON public.customers (phone);
+
+CREATE INDEX IF NOT EXISTS idx_contacts_created_at ON public.contacts (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_contacts_phone ON public.contacts (phone);
+
+CREATE INDEX IF NOT EXISTS idx_orders_date ON public.orders (date DESC);
+CREATE INDEX IF NOT EXISTS idx_orders_created_at ON public.orders (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_orders_status ON public.orders (status);
+
+CREATE INDEX IF NOT EXISTS idx_products_category_id ON public.products (category_id);
+CREATE INDEX IF NOT EXISTS idx_products_brand ON public.products (brand);
+CREATE INDEX IF NOT EXISTS idx_products_created_at ON public.products (created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_categories_type ON public.categories (type);
+CREATE INDEX IF NOT EXISTS idx_categories_created_at ON public.categories (created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_staff_username ON public.staff (username);
+CREATE INDEX IF NOT EXISTS idx_staff_status ON public.staff (status);
+
+CREATE INDEX IF NOT EXISTS idx_returns_created_at ON public.returns (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_returns_billno ON public.returns (billno);
+
+CREATE INDEX IF NOT EXISTS idx_referrals_created_at ON public.referrals (created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_timestamp ON public.chat_messages (timestamp ASC);
+
+CREATE INDEX IF NOT EXISTS idx_purchase_invoices_date ON public.purchase_invoices (date DESC);
+CREATE INDEX IF NOT EXISTS idx_purchase_invoices_invoice_no ON public.purchase_invoices (invoice_no);
+CREATE INDEX IF NOT EXISTS idx_purchase_invoices_supplier_name ON public.purchase_invoices (supplier_name);
+CREATE INDEX IF NOT EXISTS idx_purchase_invoices_created_at ON public.purchase_invoices (created_at DESC);
+
+-- ==============================================================================
 -- SETUP COMPLETE!
 -- ==============================================================================
