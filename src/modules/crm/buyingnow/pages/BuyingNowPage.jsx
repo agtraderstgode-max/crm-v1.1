@@ -70,7 +70,7 @@ export function BuyingNowPage() {
   useEffect(() => {
     fetch('/api/leads')
       .then(r => r.json())
-      .then(data => setLeads(data))
+      .then(data => setLeads(Array.isArray(data) ? data : []))
       .catch(err => console.error(err))
   }, [])
 

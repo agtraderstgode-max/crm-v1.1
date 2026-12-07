@@ -558,21 +558,21 @@ export function CustomersPage() {
   const fetchLeads = () => {
     fetch('/api/leads')
       .then(res => res.json())
-      .then(data => setLeads(data))
+      .then(data => setLeads(Array.isArray(data) ? data : []))
       .catch(err => console.error("Error fetching leads:", err))
   }
 
   const fetchOrders = () => {
     fetch('/api/orders')
       .then(res => res.json())
-      .then(data => setOrders(data))
+      .then(data => setOrders(Array.isArray(data) ? data : []))
       .catch(err => console.error("Error fetching orders:", err))
   }
 
   const fetchStaff = () => {
     fetch('/api/staff')
       .then(res => res.json())
-      .then(data => setStaffMembers(data || []))
+      .then(data => setStaffMembers(Array.isArray(data) ? data : []))
       .catch(err => console.warn("Error fetching staff:", err))
   }
 

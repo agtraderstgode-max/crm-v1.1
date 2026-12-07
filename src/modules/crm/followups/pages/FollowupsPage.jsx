@@ -103,7 +103,7 @@ export function FollowupsPage() {
     fetchLeads()
     fetch('/api/staff')
       .then(res => res.json())
-      .then(data => setStaffMembers(data || []))
+      .then(data => setStaffMembers(Array.isArray(data) ? data : []))
       .catch(err => console.warn("Error fetching staff:", err))
   }, [])
 
@@ -274,7 +274,7 @@ export function FollowupsPage() {
     setCustomDate(d.toISOString().split('T')[0])
     setLostReason('')
     setBoughtAmt('')
-    setRemarks(lead.remarks || '')   // ← Pre-fill with existing lead remarks
+    setRemarks('')
     const initialStaff = resolveStaffName(lead.attendedBy, staffMembers) || (staffList && staffList[1]) || 'Vanmathi.B'
     setAttendedStaff(initialStaff)
     setDrawerOpen(true)
@@ -289,11 +289,16 @@ export function FollowupsPage() {
     let finalRemarks = (selectedLead.remarks || '').trim()
     const staff = attendedStaff || resolveStaffName(selectedLead.attendedBy, staffMembers) || 'Vanmathi.B'
 
-    if (remarks && remarks.trim() && remarks.trim() !== finalRemarks) {
+    const rawNote = (remarks || '').trim()
+    const addedNote = finalRemarks && rawNote.startsWith(finalRemarks)
+      ? rawNote.slice(finalRemarks.length).trim()
+      : rawNote
+
+    if (addedNote && addedNote !== finalRemarks) {
       const now = new Date()
       const dateStr = now.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })
       const timeStr = now.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true }).toUpperCase()
-      const newEntry = `[${dateStr}, ${timeStr} • ${staff} • ${outcome}] ${remarks.trim()}`
+      const newEntry = `[${dateStr}, ${timeStr} • ${staff} • ${outcome}] ${addedNote}`
       finalRemarks = finalRemarks ? `${finalRemarks}\n\n${newEntry}` : newEntry
     }
     let finalExpectedAmt = selectedLead.expectedAmt
@@ -350,7 +355,7 @@ export function FollowupsPage() {
       date: getLocalYMD(),
       outcome,
       status: finalStatus,
-      remarks: remarks,
+      remarks: addedNote,
       attendedBy: staff,
       lostReason: outcome === 'Lost Customer' ? lostReason : null,
       amount: outcome === 'Customer Bought' ? boughtAmt : null,
@@ -864,21 +869,19 @@ export function FollowupsPage() {
                 </div>
               )}
 
-              {/* Call Remarks — always visible, pre-filled from lead */}
+              {/* Call Remarks — shows previous notes read-only + input for new note */}
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <label className="block text-xs font-bold text-slate-500 uppercase tracking-widest">
-                    Notes / Remarks
-                  </label>
-                  {selectedLead.remarks && (
-                    <span className="text-[10px] text-blue-500 font-medium bg-blue-50 border border-blue-100 rounded px-1.5 py-0.5">
-                      ← Previous notes pre-loaded
-                    </span>
-                  )}
-                </div>
+                <label className="block text-xs font-bold text-slate-500 uppercase tracking-widest">
+                  New Call Note / Remarks
+                </label>
+                {selectedLead.remarks && (
+                  <div className="max-h-28 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600 whitespace-pre-wrap leading-relaxed">
+                    {selectedLead.remarks}
+                  </div>
+                )}
                 <textarea
                   rows={3}
-                  placeholder="Describe what was discussed with the customer..."
+                  placeholder="Type new note from this call..."
                   value={remarks}
                   onChange={e => setRemarks(e.target.value)}
                   className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100 transition-all resize-none"

@@ -1318,7 +1318,7 @@ export function LeadsPage() {
     fetch('/api/leads')
       .then(res => res.json())
       .then(data => {
-        setLeads(data)
+        setLeads(Array.isArray(data) ? data : [])
         setLoading(false)
       })
       .catch(err => {
@@ -1328,12 +1328,12 @@ export function LeadsPage() {
 
     fetch('/api/contacts')
       .then(res => res.json())
-      .then(data => setContacts(data || []))
+      .then(data => setContacts(Array.isArray(data) ? data : []))
       .catch(err => console.warn("Error fetching contacts:", err))
 
     fetch('/api/staff')
       .then(res => res.json())
-      .then(data => setStaffMembers(data || []))
+      .then(data => setStaffMembers(Array.isArray(data) ? data : []))
       .catch(err => console.warn("Error fetching staff:", err))
   }, [])
 

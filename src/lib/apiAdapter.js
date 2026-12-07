@@ -586,24 +586,17 @@ async function fetchSettingsMap(keys) {
 
 async function fetchAllProductsFast() {
   const pageSize = 1000
-  const { data: firstPage, count } = await supabase
-    .from('products')
-    .select('*', { count: 'exact' })
-    .range(0, pageSize - 1)
-  if (!firstPage || firstPage.length === 0) return []
-  const total = count || firstPage.length
-  if (total <= pageSize || firstPage.length < pageSize) return firstPage
-
-  const pagePromises = []
-  for (let from = pageSize; from < total; from += pageSize) {
-    pagePromises.push(
-      supabase.from('products').select('*').range(from, from + pageSize - 1)
-    )
-  }
-  const pages = await Promise.all(pagePromises)
-  let all = firstPage
-  for (const p of pages) {
-    if (p.data && p.data.length > 0) all = all.concat(p.data)
+  let all = []
+  let from = 0
+  while (true) {
+    const { data } = await supabase
+      .from('products')
+      .select('*')
+      .range(from, from + pageSize - 1)
+    if (!data || data.length === 0) break
+    all = all.concat(data)
+    if (data.length < pageSize) break
+    from += pageSize
   }
   return all
 }
